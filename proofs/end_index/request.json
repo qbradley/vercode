@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../target/anneal/end_index",
+    "crate_root": "lib.rs",
+    "crate_name": "vercode_end_index",
+    "edition": "2024",
+    "target": "x86_64-unknown-linux-gnu",
+    "source_files": ["lib.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": ["end_index"]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      {"module": "Spec", "path": "Spec.lean", "role": "specification"},
+      {"module": "Proof", "path": "Proof.lean", "role": "proof"}
+    ]
+  }
+}
