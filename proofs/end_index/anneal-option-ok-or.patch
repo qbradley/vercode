@@ -1,0 +1,432 @@
+diff --git a/ci/fixtures/guard_mutation/CoreContractsRefutations.lean b/ci/fixtures/guard_mutation/CoreContractsRefutations.lean
+index 244203a..b1fc8d7 100644
+--- a/ci/fixtures/guard_mutation/CoreContractsRefutations.lean
++++ b/ci/fixtures/guard_mutation/CoreContractsRefutations.lean
+@@ -598,6 +598,23 @@ noncomputable def tryResTy (ok err : MirTy) : MirTy :=
+   .adtEnum ⟨70, 2, 0, .isize, true, [0, 1], 0, .i8, false, 0, 1, .direct⟩
+     [.struct_ ⟨71, 2, 0, [1]⟩ [ok], .struct_ ⟨72, 2, 0, [1]⟩ [err]]
+ 
++/-- `ok_or` maps the two tags oppositely to `Option`'s variant indices.
++The discarded eager error must be valid even when the receiver is `Some`. -/
++theorem refute_option_ok_or :
++    let ok := MirTy.int .isize false
++    let err := MirTy.struct_ ⟨70, 0, 0, []⟩ []
++    let dst := MirTy.adtEnum ⟨71, 16, 3, .isize, true, [0, 1], 0, .i64,
++      false, 0, 1, .direct⟩
++      [.struct_ ⟨72, 16, 3, [8]⟩ [ok], .struct_ ⟨73, 16, 3, [8]⟩ [err]]
++    let x := Val.scalar ⟨.isize, false, 123⟩
++    let run := fun o e => execCoreContractOp MemoryState.empty .optionOkOr
++      [(.option ok, .optionVal o), (err, e)] dst
++    run (some x) (.tuple []) = .ok (.adtVal 0 (.tuple [x]), MemoryState.empty) ∧
++    run none (.tuple []) = .ok (.adtVal 1 (.tuple [.tuple []]), MemoryState.empty) ∧
++    run (some x) .unit = .error .undefined ∧
++    run (some .unit) (.tuple []) = .error .undefined :=
++  ⟨rfl, rfl, rfl, rfl⟩
++
+ /-- `?`'s residual `Result<Infallible, err>`, `Variants::Single { index: 1 }`.
+ -/
+ noncomputable def tryResidualTy (err : MirTy) : MirTy :=
+diff --git a/ci/guard_mutation/mir_core_contracts.toml b/ci/guard_mutation/mir_core_contracts.toml
+index a319dcc..86dc918 100644
+--- a/ci/guard_mutation/mir_core_contracts.toml
++++ b/ci/guard_mutation/mir_core_contracts.toml
+@@ -8,6 +8,18 @@
+ #
+ # Guard-mutation catalog for `Trusted/MirSemantics/CoreContracts.lean`.
+ 
++[[guards]]
++guard_id = "core_option_ok_or_eager_error"
++target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
++target_module = "Trusted/MirSemantics/CoreContracts"
++description = "`Option::ok_or` requires a valid eager error even for `Some`"
++anchor = "      else if !checkValV2 e err then"
++replacement = "      else if false then"
++fixture_module = "CoreContractsRefutations"
++theorem_name = "refute_option_ok_or"
++sanity_module = "CoreContractsSanity"
++needs_wf_helper = false
++
+ [[guards]]
+ guard_id = "core_try_branch_result_err_breaks"
+ target_file = "trusted/lean/Trusted/MirSemantics/CoreContracts.lean"
+diff --git a/ci/stdlib_intrinsics.toml b/ci/stdlib_intrinsics.toml
+index dce0cc4..219e275 100644
+--- a/ci/stdlib_intrinsics.toml
++++ b/ci/stdlib_intrinsics.toml
+@@ -1562,6 +1562,12 @@ rust_variant = "OptionUnwrap"
+ reason = "tier1_candidate"
+ note = "Pure Option helper; candidate for Tier-1 0-TCB MIR lowering."
+ 
++[[excluded]]
++lean_ctor = "optionOkOr"
++rust_variant = "OptionOkOr"
++reason = "tier1_candidate"
++note = "Integer Option and drop-free fieldless error; candidate for Tier-1 MIR lowering."
++
+ [[excluded]]
+ lean_ctor = "tryBranchResult"
+ rust_variant = "TryBranchResult"
+diff --git a/tests/itree_diff/src/lean_trace_runner.rs b/tests/itree_diff/src/lean_trace_runner.rs
+index a72c209..c4c6626 100644
+--- a/tests/itree_diff/src/lean_trace_runner.rs
++++ b/tests/itree_diff/src/lean_trace_runner.rs
+@@ -2410,7 +2410,7 @@ def describeUndefinedStepFault (prog : Program) (frame : FrameState) (mem : Memo
+               | .unsafeCellNew _ | .unsafeCellIntoInner _
+               | .cellNew _ | .cellIntoInner _
+               | .optionIsSome _
+-              | .optionIsNone _ | .optionUnwrap _ | .intToLeBytes _ _
++              | .optionIsNone _ | .optionUnwrap _ | .optionOkOr | .intToLeBytes _ _
+               | .intFromLeBytes _ _ | .intToBeBytes _ _ | .intFromBeBytes _ _
+               | .intToNeBytes _ _ | .intFromNeBytes _ _
+               | .tryBranchResult _ _ | .tryBranchOption _
+diff --git a/tests/rustc-capture/tests/ops/core_calls.rs b/tests/rustc-capture/tests/ops/core_calls.rs
+index 846c1e9..7cea302 100644
+--- a/tests/rustc-capture/tests/ops/core_calls.rs
++++ b/tests/rustc-capture/tests/ops/core_calls.rs
+@@ -56,6 +56,42 @@ fn unsupported_calls_fail_closed() {
+     }
+ }
+ 
++#[test]
++fn option_ok_or_captures_integer_and_drop_free_zst_only() {
++    let cap = Capture::new(
++        b"pub struct E;\n\
++          pub fn selected(x: usize, n: usize) -> Result<usize, E> {\n\
++              Ok(x.checked_add(n).ok_or(E)?)\n\
++          }",
++    );
++    let out = cap.selected_command().output().unwrap();
++    assert!(out.status.success(), "{}", stderr(&out));
++    let captured = cap.lean_source();
++    for call in ["numCheckedAdd", "optionOkOr", "tryBranchResult", "fromResidualResult"] {
++        assert!(captured.contains(&format!("CoreCallOp.{call}")), "{captured}");
++    }
++
++    for (definition, error) in [
++        ("pub struct E(pub u8);", "E(1)"),
++        ("pub struct E; impl Drop for E { fn drop(&mut self) { panic!() } }", "E"),
++    ] {
++        let src = format!(
++            "{definition} pub fn selected(x: Option<usize>) -> Result<usize, E> {{ x.ok_or({error}) }}"
++        );
++        let rejected = Capture::new(src.as_bytes());
++        let out = rejected.selected_command().arg("--panic=abort").output().unwrap();
++        assert_eq!(out.status.code(), Some(1), "{out:?}");
++        let failure = status(&out);
++        assert_eq!(failure["status"], "unsupported", "{failure}");
++        let reason = failure.to_string();
++        assert!(
++            reason.contains("drop-free fieldless struct") || reason.contains("Drop impl"),
++            "{reason}"
++        );
++        rejected.assert_no_capture_artifacts();
++    }
++}
++
+ #[test]
+ fn each_sysroot_num_method_captures_its_own_kind() {
+     // Each `core::num` method maps to exactly one `SysrootNumKind`; a swapped
+diff --git a/theory/Anneal/MirSymExec/V2/Exec/OpsAndCoreCalls.lean b/theory/Anneal/MirSymExec/V2/Exec/OpsAndCoreCalls.lean
+index c507e17..e8c98dd 100644
+--- a/theory/Anneal/MirSymExec/V2/Exec/OpsAndCoreCalls.lean
++++ b/theory/Anneal/MirSymExec/V2/Exec/OpsAndCoreCalls.lean
+@@ -401,7 +401,7 @@ matching `projectValFieldV2`. -/
+   | .manuallyDropDeref _ _
+   | .strAsBytes | .ptrCast _
+   | .optionIsSome _ | .optionIsNone _
+-  | .optionTake _ | .optionUnwrap _ | .tryBranchResult _ _
++  | .optionTake _ | .optionUnwrap _ | .optionOkOr | .tryBranchResult _ _
+   | .tryBranchOption _ | .fromResidualResult _ _ | .fromResidualOption _
+   | .defaultVal _ | .refIntPartialEq _ _ _ | .refIntOrdCmp _ _
+   | .unitPartialEq _
+diff --git a/theory/Anneal/MirSymExec/V2/Soundness/CoreCalls.lean b/theory/Anneal/MirSymExec/V2/Soundness/CoreCalls.lean
+index 1583f46..d89e2ee 100644
+--- a/theory/Anneal/MirSymExec/V2/Soundness/CoreCalls.lean
++++ b/theory/Anneal/MirSymExec/V2/Soundness/CoreCalls.lean
+@@ -110,6 +110,7 @@ open Anneal.LoopInvV2 Anneal.SccSharding
+   | .optionTake _ => false
+   | .optionUnwrap _ => false
+   | .tryBranchResult _ _ => false
++  | .optionOkOr => false
+   | .tryBranchOption _ => false
+   | .fromResidualResult _ _ => false
+   | .fromResidualOption _ => false
+@@ -657,7 +658,7 @@ theorem symEvalCoreCallV2_sound {args : List Val} {base : MemoryState}
+   | manuallyDropDeref _ _
+   | strAsBytes | ptrCast _
+   | optionIsSome _ | optionIsNone _
+-  | optionTake _ | optionUnwrap _ | tryBranchResult _ _
++  | optionTake _ | optionUnwrap _ | optionOkOr | tryBranchResult _ _
+   | tryBranchOption _ | fromResidualResult _ _ | fromResidualOption _
+   | defaultVal _ | refIntPartialEq _ _ _ | refIntOrdCmp _ _
+   | unitPartialEq _
+diff --git a/tools/anneal-corpus-scan/canonical_taxonomy_v1.json b/tools/anneal-corpus-scan/canonical_taxonomy_v1.json
+index 7d30f7e..b22a6b5 100644
+--- a/tools/anneal-corpus-scan/canonical_taxonomy_v1.json
++++ b/tools/anneal-corpus-scan/canonical_taxonomy_v1.json
+@@ -549,6 +549,7 @@
+         "ir:CoreCallOp::NumWrappingShr",
+         "ir:CoreCallOp::OptionIsNone",
+         "ir:CoreCallOp::OptionIsSome",
++        "ir:CoreCallOp::OptionOkOr",
+         "ir:CoreCallOp::OptionTake",
+         "ir:CoreCallOp::OptionUnwrap",
+         "ir:CoreCallOp::PartialEqNe",
+@@ -655,6 +656,7 @@
+         "lean:CoreCallOp::numWrappingShr",
+         "lean:CoreCallOp::optionIsNone",
+         "lean:CoreCallOp::optionIsSome",
++        "lean:CoreCallOp::optionOkOr",
+         "lean:CoreCallOp::optionTake",
+         "lean:CoreCallOp::optionUnwrap",
+         "lean:CoreCallOp::partialEqNe",
+@@ -2592,11 +2594,11 @@
+       "ir:Rvalue::Binary": "Dispatcher container wrapping gated ir:BinOp enum (all 26 BinOp variants individually mapped).",
+       "ir:Rvalue::Unary": "Dispatcher container wrapping gated ir:UnOp enum (all 3 UnOp variants individually mapped).",
+       "ir:Rvalue::Cast": "Dispatcher container wrapping gated ir:CastKind enum (all 7 CastKind variants individually mapped).",
+-      "ir:Terminator::CoreCall": "Dispatcher container wrapping gated ir:CoreCallOp enum (all 136 CoreCallOp variants individually mapped).",
++      "ir:Terminator::CoreCall": "Dispatcher container wrapping the separately gated ir:CoreCallOp enum.",
+       "lean:Rvalue::binaryOp": "Dispatcher container wrapping gated lean:BinOp inductive (all 26 BinOp constructors individually mapped).",
+       "lean:Rvalue::unaryOp": "Dispatcher container wrapping gated lean:UnOp inductive (all 3 UnOp constructors individually mapped).",
+       "lean:Rvalue::cast": "Dispatcher container wrapping gated lean:CastKind inductive (all 7 CastKind constructors individually mapped).",
+-      "lean:TerminatorKind::coreCall": "Dispatcher container wrapping gated lean:CoreCallOp inductive (all 136 CoreCallOp constructors individually mapped).",
++      "lean:TerminatorKind::coreCall": "Dispatcher container wrapping the separately gated lean:CoreCallOp inductive.",
+       "lean:CastKind::unsupported": "Lean-only fail-closed sentinel constructor never emitted by rustc-capture; faults .unsupported if ever constructed.",
+       "lean:Rvalue::unsupported": "Lean-only fail-closed sentinel constructor never emitted by rustc-capture; faults .unsupported if ever constructed.",
+       "lean:StatementKind::unsupported": "Lean-only fail-closed sentinel constructor never emitted by rustc-capture; faults .unsupported if ever constructed.",
+@@ -2605,25 +2607,25 @@
+     "enum_counts": {
+       "ir:BinOp": 26,
+       "ir:CastKind": 7,
+-      "ir:CoreCallOp": 136,
++      "ir:CoreCallOp": 138,
+       "ir:Rvalue": 19,
+       "ir:Statement": 7,
+       "ir:SysrootNumKind": 6,
+       "ir:Terminator": 13,
+-      "ir:Ty": 28,
++      "ir:Ty": 29,
+       "ir:UnOp": 3,
+       "lean:BinOp": 26,
+       "lean:CastKind": 7,
+-      "lean:CoreCallOp": 136,
+-      "lean:MirTy": 28,
++      "lean:CoreCallOp": 138,
++      "lean:MirTy": 29,
+       "lean:Rvalue": 20,
+       "lean:StatementKind": 6,
+       "lean:SysrootNumKind": 6,
+       "lean:TerminatorKind": 14,
+       "lean:UnOp": 3
+     },
+-    "gated_variant_count": 491,
+-    "mapped_to_construct_count": 479,
++    "gated_variant_count": 497,
++    "mapped_to_construct_count": 481,
+     "intentionally_exempt_meta_count": 12
+   },
+   "variant_to_construct_map": {
+@@ -2729,6 +2731,7 @@
+     "ir:CoreCallOp::NumWrappingShr": "term_call_core_scalar_cmp_mem_option",
+     "ir:CoreCallOp::OptionIsNone": "term_call_core_scalar_cmp_mem_option",
+     "ir:CoreCallOp::OptionIsSome": "term_call_core_scalar_cmp_mem_option",
++    "ir:CoreCallOp::OptionOkOr": "term_call_core_scalar_cmp_mem_option",
+     "ir:CoreCallOp::OptionTake": "term_call_core_scalar_cmp_mem_option",
+     "ir:CoreCallOp::OptionUnwrap": "term_call_core_scalar_cmp_mem_option",
+     "ir:CoreCallOp::PanicAbort": "term_call_panic_abort",
+@@ -2974,6 +2977,7 @@
+     "lean:CoreCallOp::numWrappingShr": "term_call_core_scalar_cmp_mem_option",
+     "lean:CoreCallOp::optionIsNone": "term_call_core_scalar_cmp_mem_option",
+     "lean:CoreCallOp::optionIsSome": "term_call_core_scalar_cmp_mem_option",
++    "lean:CoreCallOp::optionOkOr": "term_call_core_scalar_cmp_mem_option",
+     "lean:CoreCallOp::optionTake": "term_call_core_scalar_cmp_mem_option",
+     "lean:CoreCallOp::optionUnwrap": "term_call_core_scalar_cmp_mem_option",
+     "lean:CoreCallOp::panicAbort": "term_call_panic_abort",
+diff --git a/tools/anneal-mir-eval/src/ir.rs b/tools/anneal-mir-eval/src/ir.rs
+index 98ad946..165a7ec 100644
+--- a/tools/anneal-mir-eval/src/ir.rs
++++ b/tools/anneal-mir-eval/src/ir.rs
+@@ -1178,6 +1178,7 @@ pub enum CoreCallOp {
+     OptionUnwrap {
+         inner: Ty,
+     },
++    OptionOkOr,
+     TryBranchResult {
+         ok: Ty,
+         err: Ty,
+diff --git a/trusted/lean/Trusted/MirAst/Terminators.lean b/trusted/lean/Trusted/MirAst/Terminators.lean
+index 96ada2f..2c066d7 100644
+--- a/trusted/lean/Trusted/MirAst/Terminators.lean
++++ b/trusted/lean/Trusted/MirAst/Terminators.lean
+@@ -231,7 +231,7 @@ Every other external `Call` remains `.unsupported`.
+   `.numOverflowingAdd`, `.numOverflowingSub`, `.numOverflowingMul`,
+   `.nonZeroGet`, `.nonZeroNew`, `.nonZeroNewUnchecked`, `.cmpMin`, `.cmpMax`,
+   `.cmpClamp`, `.memReplace`, `.memSwap`, `.optionIsSome`, `.optionIsNone`,
+-  `.optionTake`, `.optionUnwrap`, `.defaultVal`, `.refIntPartialEq`,
++  `.optionTake`, `.optionUnwrap`, `.optionOkOr`, `.defaultVal`, `.refIntPartialEq`,
+   `.refIntOrdCmp`, and `.unitPartialEq`
+   model the corresponding `core` slice, scalar, `NonZero`, `cmp`, `default`,
+   `mem`, and `Option` operations (`Trusted.MirSemantics.CoreContracts`).
+@@ -389,6 +389,7 @@ inductive CoreCallOp where
+   | optionIsNone (inner : MirTy)
+   | optionTake (inner : MirTy)
+   | optionUnwrap (inner : MirTy)
++  | optionOkOr
+   | tryBranchResult (ok err : MirTy)
+   | tryBranchOption (inner : MirTy)
+   | fromResidualResult (ok err : MirTy)
+diff --git a/trusted/lean/Trusted/MirSemantics/Boundary.lean b/trusted/lean/Trusted/MirSemantics/Boundary.lean
+index b3275a8..d1500f2 100644
+--- a/trusted/lean/Trusted/MirSemantics/Boundary.lean
++++ b/trusted/lean/Trusted/MirSemantics/Boundary.lean
+@@ -683,7 +683,7 @@ noncomputable def coreCallOpDynTraitIdsAdmittedV2 (vtables : List VTableDesc) :
+     tyDynTraitIdsAdmittedV2 vtables ty
+   | .tryBranchResult ok err | .fromResidualResult ok err =>
+     tyDynTraitIdsAdmittedV2 vtables ok && tyDynTraitIdsAdmittedV2 vtables err
+-  | .sliceLen | .sliceGetUncheckedRangeTo | .sliceGetUncheckedRangeFrom
++  | .optionOkOr | .sliceLen | .sliceGetUncheckedRangeTo | .sliceGetUncheckedRangeFrom
+   | .sliceGetUncheckedRange | .sliceGetUncheckedIndex
+   | .numIsMultipleOf _ _ | .numNextMultipleOf _ _ | .numDivCeil _ _
+   | .numCheckedAdd _ _ | .numCheckedMul _ _ | .numCheckedSub _ _
+diff --git a/trusted/lean/Trusted/MirSemantics/CoreContracts.lean b/trusted/lean/Trusted/MirSemantics/CoreContracts.lean
+index d49ac3e..6ac63ad 100644
+--- a/trusted/lean/Trusted/MirSemantics/CoreContracts.lean
++++ b/trusted/lean/Trusted/MirSemantics/CoreContracts.lean
+@@ -1372,6 +1372,26 @@ noncomputable def execCoreContractOpInfallible (m : MemoryState)
+       .error .unsupported
+     else
+       execMemReplace m (.option inner) p (.optionVal none)
++  -- `Option::ok_or`: "Some(v) => Ok(v)," and "None => Err(err),"
++  -- https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/option.rs#L1334-L1339
++  -- Capture rejects error types with drop glue: discarding `e` on `Some`
++  -- cannot execute user code. Validate `e` even when it is discarded.
++  | .optionOkOr, [(.option (.int w s), .optionVal o), (.struct_ l [], e)] =>
++    let ok := MirTy.int w s
++    let err := MirTy.struct_ l []
++    match dstTy with
++    | .adtEnum _ vs =>
++      if !Nat.beq l.size 0 || !adtResultShapeV2 ok err vs then
++        .error .unsupported
++      else if !checkValV2 e err then
++        .error .undefined
++      else
++        match o with
++        | some v =>
++          if checkValV2 v ok then .ok (.adtVal 0 (.tuple [v]), m)
++          else .error .undefined
++        | none => .ok (.adtVal 1 (.tuple [e]), m)
++    | _ => .error .unsupported
+   -- `<Result<ok, err> as Try>::branch` (`library/core/src/result.rs:2177-2182`,
+   -- `rust-lang/rust` `f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1`):
+   -- "Ok(v) => ControlFlow::Continue(v), Err(e) => ControlFlow::Break(Err(e))".
+diff --git a/trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean b/trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean
+index 0bb019e..2b4ee46 100644
+--- a/trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean
++++ b/trusted/lean/Trusted/MirSemantics/Step/CoreDispatchV2.lean
+@@ -1130,7 +1130,7 @@ noncomputable def execCoreCallWithMemOutcome (m : MemoryState)
+   | .ptrWriteUnaligned _
+   | .ptrCopyNonoverlapping _ _ | .ptrCopyFromNonoverlapping _ | .ptrWrite _
+   | .ptrCopy _ _ | .ptrCopyFrom _ | .ptrSwap _ | .optionIsSome _
+-  | .optionIsNone _ | .optionTake _ | .optionUnwrap _ | .tryBranchResult _ _
++  | .optionIsNone _ | .optionTake _ | .optionUnwrap _ | .optionOkOr | .tryBranchResult _ _
+   | .tryBranchOption _ | .fromResidualResult _ _ | .fromResidualOption _
+   | .defaultVal _ | .refIntPartialEq _ _ _ | .refIntOrdCmp _ _
+   | .unitPartialEq _
+@@ -1330,7 +1330,7 @@ noncomputable def isPureValueCoreCallOpTb : CoreCallOp → Bool
+   | .numOverflowingAdd _ _ | .numOverflowingSub _ _ | .numOverflowingMul _ _
+   | .cmpMin _ _ | .cmpMax _ _ | .cmpClamp _ _ | .memSizeOf _ | .usizeUncheckedSub
+   | .intToLeBytes _ _ | .intFromLeBytes _ _ | .optionUnwrap _
+-  | .tryBranchResult _ _ | .tryBranchOption _
++  | .optionOkOr | .tryBranchResult _ _ | .tryBranchOption _
+   | .fromResidualResult _ _ | .fromResidualOption _ | .panicAbort => true
+   | _ => false
+ 
+diff --git a/trusted/rustc-capture/src/extract/calls/core_ops.rs b/trusted/rustc-capture/src/extract/calls/core_ops.rs
+index f4dba86..028a647 100644
+--- a/trusted/rustc-capture/src/extract/calls/core_ops.rs
++++ b/trusted/rustc-capture/src/extract/calls/core_ops.rs
+@@ -664,6 +664,23 @@ pub(in crate::extract) fn core_call_op<'tcx>(
+                 inner: ty(tcx, inner_ty)?,
+             })
+         }
++        "core::option::Option::<T>::ok_or" => {
++            // "Some(v) => Ok(v), None => Err(err)": on Some the eager error
++            // is dropped. A fieldless layout alone does not rule out Drop.
++            // https://github.com/rust-lang/rust/blob/f8a08b688cbe60acc386ed1fbd1b7cbaaf5576b1/library/core/src/option.rs#L1334-L1339
++            let [ok, err] = fn_args.as_slice() else {
++                return Err(format!("unexpected type arguments in {path}"));
++            };
++            if !ok.as_type().is_some_and(|t| matches!(t.kind(), ty::Int(_) | ty::Uint(_)))
++                || !err.as_type().is_some_and(|t| {
++                    matches!(t.kind(), ty::Adt(d, _) if d.is_struct() && d.non_enum_variant().fields.is_empty())
++                        && !t.needs_drop(tcx, typing_env)
++                })
++            {
++                return Err(format!("{path} requires an integer and a drop-free fieldless struct"));
++            }
++            Ok(ir::CoreCallOp::OptionOkOr)
++        }
+         // `?`: `Try::branch` and `FromResidual::from_residual` on `Result` and
+         // `Option`, resolved to their `core` impls, whose generic arguments
+         // are the impls' (`[T, E]` for `impl<T, E> Try for Result<T, E>`;
+diff --git a/trusted/rustc-capture/src/ir/body.rs b/trusted/rustc-capture/src/ir/body.rs
+index f956978..7d4223d 100644
+--- a/trusted/rustc-capture/src/ir/body.rs
++++ b/trusted/rustc-capture/src/ir/body.rs
+@@ -2692,6 +2692,11 @@ impl Body {
+                                 || (matches!(inner, Ty::NonZero(_))
+                                     && opt_ty.adt_option_payload() == Some(inner)))
+                                 && dst_ty == *inner => {}
++                        (CoreCallOp::OptionOkOr, [Ty::Option { elem }, err])
++                            if matches!(elem.as_ref(), Ty::Int(_))
++                                && matches!(err, Ty::Struct(s) if s.fields().is_empty()
++                                    && s.layout().size() == 0)
++                                && dst_ty.adt_result_payloads() == Some((elem.as_ref(), err)) => {}
+                         (
+                             CoreCallOp::PanicAbort,
+                             [Ty::Ref {
+@@ -3941,7 +3946,8 @@ impl Body {
+                             f(ok);
+                             f(err);
+                         }
+-                        CoreCallOp::SliceLen
++                        CoreCallOp::OptionOkOr
++                        | CoreCallOp::SliceLen
+                         | CoreCallOp::SliceGetUncheckedRangeTo
+                         | CoreCallOp::SliceGetUncheckedRangeFrom
+                         | CoreCallOp::SliceGetUncheckedRange
+diff --git a/trusted/rustc-capture/src/ir/terminators.rs b/trusted/rustc-capture/src/ir/terminators.rs
+index 94521da..b1d3132 100644
+--- a/trusted/rustc-capture/src/ir/terminators.rs
++++ b/trusted/rustc-capture/src/ir/terminators.rs
+@@ -223,6 +223,8 @@ pub enum CoreCallOp {
+     OptionUnwrap {
+         inner: Ty,
+     },
++    /// `Option<I>::ok_or(E)`, for integer `I` and a fieldless, drop-free ZST `E`.
++    OptionOkOr,
+     /// `<Result<ok, err> as Try>::branch`.
+     TryBranchResult {
+         ok: Ty,
+@@ -825,7 +827,8 @@ impl Terminator {
+                     | CoreCallOp::FromResidualResult { ok, err } => {
+                         1 + ok.ast_nodes() + err.ast_nodes()
+                     }
+-                    CoreCallOp::SliceLen
++                    CoreCallOp::OptionOkOr
++                    | CoreCallOp::SliceLen
+                     | CoreCallOp::SliceGetUncheckedRangeTo
+                     | CoreCallOp::SliceGetUncheckedRangeFrom
+                     | CoreCallOp::SliceGetUncheckedRange
+diff --git a/trusted/rustc-capture/src/lean.rs b/trusted/rustc-capture/src/lean.rs
+index 9d99a89..7f92b78 100644
+--- a/trusted/rustc-capture/src/lean.rs
++++ b/trusted/rustc-capture/src/lean.rs
+@@ -1138,6 +1138,7 @@ fn core_call_op(tys: &TyDefs, op: &CoreCallOp, indent: usize) -> String {
+         CoreCallOp::OptionUnwrap { inner } => {
+             format!("(Trusted.MirAst.CoreCallOp.optionUnwrap {})", ty_at(tys, inner, indent))
+         }
++        CoreCallOp::OptionOkOr => "Trusted.MirAst.CoreCallOp.optionOkOr".into(),
+         CoreCallOp::TryBranchResult { ok, err } => format!(
+             "(Trusted.MirAst.CoreCallOp.tryBranchResult {} {})",
+             ty_at(tys, ok, indent),
